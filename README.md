@@ -44,4 +44,3 @@ For an interactive shell with the Pico toolchain:
 ```sh
 nix develop
 ```
-# pico-w-hs
