@@ -2,7 +2,8 @@ module Lib where
 
 import Data.List (find, intercalate, isInfixOf)
 import Data.Maybe (catMaybes, listToMaybe)
-import System.Directory (doesDirectoryExist, listDirectory)
+import System.Directory (createDirectoryIfMissing, doesDirectoryExist, listDirectory)
+import System.FilePath ((</>))
 import System.Process (readProcess)
 
 data PicoMode
@@ -203,3 +204,108 @@ infixr 3 <|>
 (<|>) :: Maybe a -> Maybe a -> Maybe a
 Nothing <|> rhs = rhs
 lhs <|> _ = lhs
+
+data BlinkStep
+  = ToggleLed
+  | DelayUs Int
+  deriving (Show, Eq)
+
+blinkLoop :: [BlinkStep]
+blinkLoop =
+  cycle
+    [ ToggleLed
+    , DelayUs 200000
+    ]
+
+writeBlinkHsProject :: FilePath -> FilePath -> IO ()
+writeBlinkHsProject outDir sdkPath = do
+  createDirectoryIfMissing True outDir
+  writeFile (outDir </> "CMakeLists.txt") (renderBlinkHsCMake sdkPath)
+  writeFile (outDir </> "main.c") renderBlinkHsMainC
+
+renderBlinkHsCMake :: FilePath -> String
+renderBlinkHsCMake sdkPath =
+  unlines
+    [ "cmake_minimum_required(VERSION 3.21)"
+    , ""
+    , "if (NOT PICO_SDK_PATH AND DEFINED ENV{PICO_SDK_PATH})"
+    , "  set(PICO_SDK_PATH $ENV{PICO_SDK_PATH})"
+    , "endif()"
+    , ""
+    , "include(${PICO_SDK_PATH}/external/pico_sdk_import.cmake)"
+    , ""
+    , "project(blink_hs C CXX ASM)"
+    , ""
+    , "set(CMAKE_C_STANDARD 11)"
+    , "set(CMAKE_CXX_STANDARD 17)"
+    , ""
+    , "pico_sdk_init()"
+    , ""
+    , "add_executable(blink_hs"
+    , "  main.c"
+    , ")"
+    , ""
+    , "target_link_libraries(blink_hs"
+    , "  pico_stdlib"
+    , "  pico_cyw43_arch_none"
+    , ")"
+    , ""
+    , "pico_enable_stdio_uart(blink_hs 0)"
+    , "pico_enable_stdio_usb(blink_hs 0)"
+    , ""
+    , "target_compile_definitions(blink_hs PRIVATE"
+    , "  PICO_DEFAULT_LED_PIN=CYW43_WL_GPIO_LED_PIN"
+    , ")"
+    , ""
+    , "if (PICO_CYW43_SUPPORTED)"
+    , "  target_compile_definitions(blink_hs PRIVATE"
+    , "    BLINK_USE_CYW43=1"
+    , "  )"
+    , "endif()"
+    , ""
+    , "target_include_directories(blink_hs PRIVATE"
+    , "  " <> sdkPath <> "/src/rp2_common/pico_cyw43_arch/include"
+    , "  " <> sdkPath <> "/lib/cyw43-driver/src"
+    , ")"
+    , ""
+    , "pico_add_extra_outputs(blink_hs)"
+    ]
+
+renderBlinkHsMainC :: String
+renderBlinkHsMainC =
+  unlines $
+    [ "#include <stdbool.h>"
+    , "#include \"pico/cyw43_arch.h\""
+    , "#include \"pico/stdlib.h\""
+    , ""
+    , "int main(void) {"
+    , "#if BLINK_USE_CYW43"
+    , "    if (cyw43_arch_init()) {"
+    , "        return 1;"
+    , "    }"
+    , "    bool led_on = false;"
+    , "#else"
+    , "    const uint led_pin = PICO_DEFAULT_LED_PIN;"
+    , ""
+    , "    gpio_init(led_pin);"
+    , "    gpio_set_dir(led_pin, GPIO_OUT);"
+    , "#endif"
+    , ""
+    , "    while (true) {"
+    ]
+      ++ map ("        " ++) (concatMap renderBlinkStep (take 2 blinkLoop))
+      ++ [ "    }"
+         , "}"
+         ]
+
+renderBlinkStep :: BlinkStep -> [String]
+renderBlinkStep ToggleLed =
+  [ "#if BLINK_USE_CYW43"
+  , "led_on = !led_on;"
+  , "cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, led_on);"
+  , "#else"
+  , "gpio_xor_mask(1u << PICO_DEFAULT_LED_PIN);"
+  , "#endif"
+  ]
+renderBlinkStep (DelayUs micros) =
+  [ "sleep_ms(" <> show (micros `div` 1000) <> ");" ]

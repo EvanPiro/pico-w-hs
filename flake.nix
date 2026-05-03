@@ -20,6 +20,46 @@
           hsStarter = pkgs.haskell.lib.dontCheck hsStarterSrc;
           picoSdkPath = "${pico-sdk-src}";
           picoToolchainPath = pkgs.gcc-arm-embedded;
+          mkPicoBlink = { pname, src, binaryName }:
+            pkgs.stdenv.mkDerivation {
+              inherit pname src;
+              version = "0.1.0";
+
+              nativeBuildInputs = with pkgs; [
+                cmake
+                ninja
+                gcc-arm-embedded
+                python3
+              ];
+
+              dontConfigure = true;
+
+              buildPhase = ''
+                runHook preBuild
+
+                cmake -S . -B build/${binaryName} -G Ninja \
+                  -DPICO_SDK_PATH="${picoSdkPath}" \
+                  -DPICO_TOOLCHAIN_PATH="${picoToolchainPath}" \
+                  -DPICO_BOARD=pico_w \
+                  -DPICO_PLATFORM=rp2040 \
+                  -Dpicotool_DIR="${pkgs.picotool}/lib/cmake/picotool" \
+                  -DCMAKE_BUILD_TYPE=Release
+
+                cmake --build build/${binaryName}
+
+                runHook postBuild
+              '';
+
+              installPhase = ''
+                runHook preInstall
+
+                mkdir -p "$out"
+                cp build/${binaryName}/${binaryName}.uf2 "$out/"
+                cp build/${binaryName}/${binaryName}.elf "$out/"
+
+                runHook postInstall
+              '';
+            };
           blinkSource = pkgs.runCommand "pico-blink-src" { } ''
             mkdir -p "$out"
 
@@ -101,74 +141,60 @@
             }
             EOF
           '';
-          blink = pkgs.stdenv.mkDerivation {
+          blinkHsSource = pkgs.runCommand "pico-blink-hs-src" { } ''
+            ${hsStarter}/bin/hs-starter --emit-blink-hs "$out" "${picoSdkPath}"
+          '';
+          blink = mkPicoBlink {
             pname = "pico-blink";
-            version = "0.1.0";
             src = blinkSource;
-
-            nativeBuildInputs = with pkgs; [
-              cmake
-              ninja
-              gcc-arm-embedded
-              python3
-            ];
-
-            dontConfigure = true;
-
-            buildPhase = ''
-              runHook preBuild
-
-              cmake -S . -B build/pico-blink -G Ninja \
-                -DPICO_SDK_PATH="${picoSdkPath}" \
-                -DPICO_TOOLCHAIN_PATH="${picoToolchainPath}" \
-                -DPICO_BOARD=pico_w \
-                -DPICO_PLATFORM=rp2040 \
-                -Dpicotool_DIR="${pkgs.picotool}/lib/cmake/picotool" \
-                -DCMAKE_BUILD_TYPE=Release
-
-              cmake --build build/pico-blink
-
-              runHook postBuild
-            '';
-
-            installPhase = ''
-              runHook preInstall
-
-              mkdir -p "$out"
-              cp build/pico-blink/blink.uf2 "$out/"
-              cp build/pico-blink/blink.elf "$out/"
-
-              runHook postInstall
-            '';
+            binaryName = "blink";
           };
-          flash = pkgs.writeShellApplication {
+          blinkHs = mkPicoBlink {
+            pname = "pico-blink-hs";
+            src = blinkHsSource;
+            binaryName = "blink_hs";
+          };
+          mkFlash = { name, package, uf2Name }:
+            pkgs.writeShellApplication {
+              inherit name;
+              runtimeInputs = with pkgs; [ coreutils ];
+              text = ''
+                set -euo pipefail
+
+                uf2="${package}/${uf2Name}"
+                mountpoint="''${PICO_MOUNTPOINT:-/Volumes/RPI-RP2}"
+                target="$mountpoint/$(basename "$uf2")"
+
+                if [ ! -d "$mountpoint" ]; then
+                  echo "Pico mass-storage volume not found at $mountpoint." >&2
+                  echo "Hold BOOTSEL while plugging in the Pico, or set PICO_MOUNTPOINT." >&2
+                  exit 1
+                fi
+
+                cp "$uf2" "$target"
+                sync
+                echo "Flashed $uf2 to $target"
+              '';
+            };
+          flash = mkFlash {
             name = "flash-pico-blink";
-            runtimeInputs = with pkgs; [ coreutils ];
-            text = ''
-              set -euo pipefail
-
-              uf2="${self'.packages.blink}/blink.uf2"
-              mountpoint="''${PICO_MOUNTPOINT:-/Volumes/RPI-RP2}"
-              target="$mountpoint/$(basename "$uf2")"
-
-              if [ ! -d "$mountpoint" ]; then
-                echo "Pico mass-storage volume not found at $mountpoint." >&2
-                echo "Hold BOOTSEL while plugging in the Pico, or set PICO_MOUNTPOINT." >&2
-                exit 1
-              fi
-
-              cp "$uf2" "$target"
-              sync
-              echo "Flashed $uf2 to $target"
-            '';
+            package = self'.packages.blink;
+            uf2Name = "blink.uf2";
+          };
+          flashHs = mkFlash {
+            name = "flash-pico-blink-hs";
+            package = self'.packages.blink-hs;
+            uf2Name = "blink_hs.uf2";
           };
         in
         {
           packages.default = hsStarter;
           packages.blink = blink;
+          packages.blink-hs = blinkHs;
 
           checks.default = pkgs.haskell.lib.doCheck hsStarterSrc;
           checks.blink = blink;
+          checks.blink-hs = blinkHs;
 
           apps.default = {
             type = "app";
@@ -177,6 +203,10 @@
           apps.flash = {
             type = "app";
             program = "${flash}/bin/flash-pico-blink";
+          };
+          apps.flash-hs = {
+            type = "app";
+            program = "${flashHs}/bin/flash-pico-blink-hs";
           };
 
           devShells.default = pkgs.mkShell {
